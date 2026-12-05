@@ -101,19 +101,20 @@ func TestBatchDeleteVsPerBlockAgainstLiveS3(t *testing.T) {
 	t.Logf("%d blocks: old = %d list + %d delete requests, new = %d list + %d batch delete requests",
 		blocks, before.list, before.deleteOne+before.deleteBatch, after.list, after.deleteOne+after.deleteBatch)
 
+	if before.list != blocks || before.deleteOne+before.deleteBatch != blocks {
+		t.Fatalf("old path baseline unexpected: list=%d delete=%d", before.list, before.deleteOne+before.deleteBatch)
+	}
+	if after.list != 0 || after.deleteOne+after.deleteBatch > 1 {
+		t.Fatalf("batch path expected 0 list and 1 request, got list=%d delete=%d", after.list, after.deleteOne+after.deleteBatch)
+	}
+
+	// the verification listing shares the counting transport, so the counts are asserted first
 	remaining, err := drv.List(strings.TrimSuffix(blockBase, "/") + "/")
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
 	if len(remaining) != 0 {
 		t.Fatalf("batch delete left %d blocks behind on the live backend", len(remaining))
-	}
-
-	if before.list != blocks || before.deleteOne+before.deleteBatch != blocks {
-		t.Fatalf("old path baseline unexpected: list=%d delete=%d", before.list, before.deleteOne+before.deleteBatch)
-	}
-	if after.list != 0 || after.deleteOne+after.deleteBatch > 1 {
-		t.Fatalf("batch path expected 0 list and 1 request, got list=%d delete=%d", after.list, after.deleteOne+after.deleteBatch)
 	}
 }
 
