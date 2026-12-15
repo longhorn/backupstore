@@ -1,6 +1,7 @@
 package backupstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -116,6 +117,10 @@ func (m *deltaMockStoreDriver) Write(dst string, rs io.ReadSeeker) error {
 func (m *deltaMockStoreDriver) List(listPath string) ([]string, error) {
 	fis, err := afero.ReadDir(m.fs, listPath)
 	if err != nil {
+		// Production drivers return an empty list when the prefix or directory is absent.
+		if os.IsNotExist(err) {
+			return []string{}, nil
+		}
 		return nil, err
 	}
 
@@ -1009,4 +1014,92 @@ func TestRestoreBlockProducersStopOnContextCancel(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestEncryptedDeltaBlockBackupRoundTrip(t *testing.T) {
+	assert := assert.New(t)
+
+	driver := newDeltaMockStoreDriver(t)
+	cfg := newTestEncryptionConfig(t, "secret-a")
+	ops := newMockDeltaOps()
+	config := newDeltaBackupConfig(ops)
+	config.Encryption = cfg
+
+	_, err := CreateDeltaBlockBackup("backup-enc", config)
+	assert.NoError(err)
+	ops.waitForSnapshotClosed(t)
+	assert.Empty(ops.getLastStatus(t).errMessage)
+
+	volume, err := loadVolume(driver, deltaVolumeName)
+	assert.NoError(err)
+	assert.Equal("secret-a", volume.Encryption.SecretName())
+	backup, err := loadBackup(driver, "backup-enc", deltaVolumeName)
+	assert.NoError(err)
+	assert.Equal("secret-a", backup.Encryption.SecretName())
+	assert.Len(backup.Blocks, 2)
+
+	plaintext := bytes.Repeat([]byte{1}, int(deltaBlockSize))
+	var blockPath string
+	err = afero.Walk(driver.fs, getBlockPath(deltaVolumeName), func(path string, info fs.FileInfo, walkErr error) error {
+		if walkErr != nil || info.IsDir() || filepath.Ext(path) != BLK_SUFFIX {
+			return walkErr
+		}
+		stored, readErr := afero.ReadFile(driver.fs, path)
+		if readErr != nil {
+			return readErr
+		}
+		assert.NotEqual(plaintext, stored, "stored block is still plaintext")
+		if blockPath == "" {
+			blockPath = path
+		}
+		return nil
+	})
+	assert.NoError(err)
+	assert.NotEmpty(blockPath)
+
+	backupURL := EncodeBackupURL("backup-enc", deltaVolumeName, deltaDriverURL)
+	restoreOps := newMockRestoreOps()
+	restoreConfig := newDeltaRestoreConfig(t, backupURL, restoreOps)
+	restoreConfig.Encryption = cfg
+	assert.NoError(RestoreDeltaBlockBackup(context.Background(), restoreConfig))
+	finalStatus := restoreOps.waitForTerminalStatus(t)
+	assert.NoError(finalStatus.err)
+	restored, err := os.ReadFile(restoreConfig.Filename)
+	assert.NoError(err)
+	assert.Equal(plaintext, restored[:deltaBlockSize])
+
+	missingKey := newMockRestoreOps()
+	missingConfig := newDeltaRestoreConfig(t, backupURL, missingKey)
+	err = RestoreDeltaBlockBackup(context.Background(), missingConfig)
+	assert.ErrorContains(err, `required backup encryption secret "secret-a" is unavailable`)
+
+	stored, err := afero.ReadFile(driver.fs, blockPath)
+	assert.NoError(err)
+	stored[0] ^= 0x01
+	assert.NoError(afero.WriteFile(driver.fs, blockPath, stored, 0644))
+	tampered := newMockRestoreOps()
+	tamperedConfig := newDeltaRestoreConfig(t, backupURL, tampered)
+	tamperedConfig.Encryption = cfg
+	assert.NoError(RestoreDeltaBlockBackup(context.Background(), tamperedConfig))
+	tamperedStatus := tampered.waitForTerminalStatus(t)
+	assert.ErrorIs(tamperedStatus.err, ErrBackupDecryptionFailed)
+
+	ops2 := newMockDeltaOps()
+	ops2.localSnapshots[deltaSnapshotName] = true
+	ops2.mappings = &types.Mappings{
+		BlockSize: deltaBlockSize,
+		Mappings:  []types.Mapping{{Offset: 2 * deltaBlockSize, Size: deltaBlockSize}},
+	}
+	config2 := newDeltaBackupConfig(ops2)
+	config2.Snapshot = &Snapshot{Name: "snap-3", CreatedTime: "2026-08-21T00:00:00Z"}
+	config2.Encryption = cfg
+	incremental, err := CreateDeltaBlockBackup("backup-enc-2", config2)
+	assert.NoError(err)
+	assert.True(incremental)
+	ops2.waitForSnapshotClosed(t)
+	assert.Empty(ops2.getLastStatus(t).errMessage)
+	backup2, err := loadBackup(driver, "backup-enc-2", deltaVolumeName)
+	assert.NoError(err)
+	assert.Equal("secret-a", backup2.Encryption.SecretName())
+	assert.Equal(backup.Blocks[0].BlockChecksum, backup2.Blocks[0].BlockChecksum)
 }

@@ -20,7 +20,8 @@ import (
 // memDriver is an in-memory BackupStoreDriver that persists writes, used to exercise the
 // encryption metadata and block paths without a real backup target.
 type memDriver struct {
-	files map[string][]byte
+	files   map[string][]byte
+	listErr error
 }
 
 func newMemDriver() *memDriver { return &memDriver{files: map[string][]byte{}} }
@@ -73,6 +74,10 @@ func (m *memDriver) Write(dst string, rs io.ReadSeeker) error {
 }
 
 func (m *memDriver) List(listPath string) ([]string, error) {
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
+	// A missing path is an empty list, matching the S3, Azure, and filesystem drivers.
 	prefix := strings.TrimSuffix(listPath, "/") + "/"
 	seen := map[string]struct{}{}
 	for name := range m.files {
@@ -81,7 +86,7 @@ func (m *memDriver) List(listPath string) ([]string, error) {
 		}
 	}
 	if len(seen) == 0 {
-		return nil, fmt.Errorf("%v not found", listPath)
+		return []string{}, nil
 	}
 	names := []string{}
 	for name := range seen {
@@ -161,6 +166,10 @@ func TestBlockCipherRoundTripAndTamper(t *testing.T) {
 
 		_, err = blkCipher.decrypt(ciphertext[:len(ciphertext)-1])
 		assert.True(t, errors.Is(err, ErrBackupDecryptionFailed), "%s: truncated", name)
+
+		// Capacity equal to length is what makes DecryptBuffer panic on a short header.
+		_, err = blkCipher.decrypt(bytes.Clone(ciphertext[:1]))
+		assert.True(t, errors.Is(err, ErrBackupDecryptionFailed), "%s: one-byte fragment", name)
 	}
 
 	_, otherCipher, err := newEncryptionKeyFile(newTestEncryptionConfig(t, "s"))
@@ -262,6 +271,14 @@ func TestReconcileBackupEncryption(t *testing.T) {
 		driver.files[getBlockFilePath("vol", strings.Repeat("ab", 32))] = []byte("plaintext block")
 		_, err := reconcileBackupEncryption(driver, &Volume{Name: "vol"}, cfgA)
 		assert.ErrorContains(t, err, "cannot change from unencrypted")
+	})
+
+	t.Run("a listing failure does not establish encryption", func(t *testing.T) {
+		driver := newMemDriver()
+		driver.listErr = fmt.Errorf("storage unavailable")
+		_, err := reconcileBackupEncryption(driver, &Volume{Name: "vol"}, cfgA)
+		assert.ErrorContains(t, err, "failed to list blocks")
+		assert.False(t, driver.FileExists(getEncryptionKeyFilePath("vol")))
 	})
 }
 
