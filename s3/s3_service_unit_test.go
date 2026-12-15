@@ -188,7 +188,7 @@ func newTestService(t *testing.T, endpoint string) *service {
 // TestWriteUsesSinglePutObjectForLargePayload is a regression test for large
 // backup_*.cfg files (whose size grows with the number of blocks in a
 // backup) being silently routed through a multipart upload once they cross
-// the AWS SDK's default 5 MiB PartSize threshold. Some S3-interop providers
+// the transfer manager's default 16 MiB MultipartUploadThreshold. Some S3-interop providers
 // (e.g. Google Cloud Storage) reject that multipart request shape with
 // SignatureDoesNotMatch, even though a plain PutObject request of the same
 // object succeeds. It asserts that PutObjectAsSinglePart (used by
@@ -200,8 +200,8 @@ func TestWriteUsesSinglePutObjectForLargePayload(t *testing.T) {
 
 	svc := newTestService(t, server.URL)
 
-	// 8 MiB payload: bigger than the SDK's default 5 MiB multipart threshold.
-	payload := bytes.Repeat([]byte("a"), 8*1024*1024)
+	// 20 MiB payload: bigger than the transfer manager's default 16 MiB multipart threshold.
+	payload := bytes.Repeat([]byte("a"), 20*1024*1024)
 
 	if err := svc.PutObjectAsSinglePart(context.Background(), "backups/backup_test.cfg", bytes.NewReader(payload)); err != nil {
 		t.Fatalf("PutObjectAsSinglePart failed: %v", err)
@@ -224,7 +224,7 @@ func TestWriteUsesSinglePutObjectForLargePayload(t *testing.T) {
 // TestPutObjectUsesMultipartForLargePayload documents the contrasting
 // behavior of the multipart-capable PutObject path (used by Upload, e.g.
 // single-file backups and system-backup bundles): a payload above the
-// default 5 MiB threshold does go through
+// default 16 MiB threshold does go through
 // CreateMultipartUpload/UploadPart/CompleteMultipartUpload.
 func TestPutObjectUsesMultipartForLargePayload(t *testing.T) {
 	server := newFakeS3Server()
@@ -232,7 +232,7 @@ func TestPutObjectUsesMultipartForLargePayload(t *testing.T) {
 
 	svc := newTestService(t, server.URL)
 
-	payload := bytes.Repeat([]byte("a"), 8*1024*1024)
+	payload := bytes.Repeat([]byte("a"), 20*1024*1024)
 
 	if err := svc.PutObject(context.Background(), "backups/large-file.bak", bytes.NewReader(payload)); err != nil {
 		t.Fatalf("PutObject failed: %v", err)

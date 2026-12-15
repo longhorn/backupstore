@@ -16,7 +16,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -278,7 +277,9 @@ func (s *service) PutObject(ctx context.Context, key string, reader io.ReadSeeke
 	// encoding is not supported". Align the uploader with the client's
 	// WhenRequired setting so checksums (and aws-chunked encoding) are only
 	// used when required.
-	uploader := manager.NewUploader(svc, func(u *manager.Uploader) {
+	// According to https://github.com/aws/aws-sdk-go-v2/discussions/3306
+	// Migrate from `manager.NewUploader` to `transfermanager.New`
+	uploader := transfermanager.New(svc, func(u *transfermanager.Options) {
 		u.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 	})
 
@@ -287,13 +288,13 @@ func (s *service) PutObject(ctx context.Context, key string, reader io.ReadSeeke
 		return errors.Wrapf(err, "failed to seek reader to offset 0")
 	}
 
-	params := &s3.PutObjectInput{
+	params := &transfermanager.UploadObjectInput{
 		Bucket: aws.String(s.Bucket),
 		Key:    aws.String(key),
 		Body:   reader,
 	}
 
-	_, err = uploader.Upload(ctx, params)
+	_, err = uploader.UploadObject(ctx, params)
 	if err != nil {
 		// If the error message contains InvalidRequestErrorMsg, it indicates that the S3-Compatible services do not support AWS Signature Version 4 and the request should be signed with AWS Signature Version 2.
 		// In this case, we can fallback to a single-part upload which is compatible with AWS Signature Version 2.
@@ -308,12 +309,13 @@ func (s *service) PutObject(ctx context.Context, key string, reader io.ReadSeeke
 }
 
 // PutObjectAsSinglePart uploads an object using a single PutObject request,
-// bypassing the manager.Uploader (which switches to a multipart upload path
-// whenever the payload exceeds the SDK's default 5 MiB PartSize).
+// bypassing the transfermanager (which switches to a multipart upload path
+// whenever the payload exceeds its default 16 MiB MultipartUploadThreshold).
+// transfermanager/api_client.go: const defaultMultipartUploadThreshold = 1024 * 1024 * 16.
 //
 // This is the safe path for backup metadata (e.g. backup_*.cfg, volume.cfg)
 // whose size grows with the number of blocks in a backup and can therefore
-// cross the 5 MiB threshold on large volumes. Some S3-interop providers
+// cross the 16 MiB threshold on large volumes. Some S3-interop providers
 // (e.g. Google Cloud Storage) reject the resulting multipart request path
 // with SignatureDoesNotMatch, even though a plain PutObject request of the
 // same object succeeds. A single PutObject request supports objects up to
