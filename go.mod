@@ -18,7 +18,7 @@ require (
 	github.com/pierrec/lz4/v4 v4.1.34
 	github.com/sirupsen/logrus v1.10.2
 	github.com/slok/goresilience v0.2.0
-	github.com/spf13/afero v1.15.0
+	github.com/spf13/afero v1.16.1
 	github.com/stretchr/testify v1.12.1
 	github.com/urfave/cli/v3 v3.14.0
 	golang.org/x/net v0.64.0
