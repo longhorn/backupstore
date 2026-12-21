@@ -20,7 +20,7 @@ func TestEncryptedBlockReadPath(t *testing.T) {
 	driver := newMemDriver()
 	cfg := newTestEncryptionConfig(t, "secret-a")
 	volume := &Volume{Name: "vol"}
-	blkCipher, err := reconcileBackupEncryption(driver, volume, cfg)
+	blkCipher, err := loadOrCreateVolumeCipher(driver, volume, cfg)
 	require.NoError(t, err)
 
 	block := make([]byte, 2*1024*1024)

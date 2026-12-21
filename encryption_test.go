@@ -20,7 +20,8 @@ import (
 // memDriver is an in-memory BackupStoreDriver that persists writes, used to exercise the
 // encryption metadata and block paths without a real backup target.
 type memDriver struct {
-	files map[string][]byte
+	files   map[string][]byte
+	listErr error
 }
 
 func newMemDriver() *memDriver { return &memDriver{files: map[string][]byte{}} }
@@ -73,6 +74,10 @@ func (m *memDriver) Write(dst string, rs io.ReadSeeker) error {
 }
 
 func (m *memDriver) List(listPath string) ([]string, error) {
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
+	// A missing path is an empty list, matching the S3, Azure, and filesystem drivers.
 	prefix := strings.TrimSuffix(listPath, "/") + "/"
 	seen := map[string]struct{}{}
 	for name := range m.files {
@@ -81,7 +86,7 @@ func (m *memDriver) List(listPath string) ([]string, error) {
 		}
 	}
 	if len(seen) == 0 {
-		return nil, fmt.Errorf("%v not found", listPath)
+		return []string{}, nil
 	}
 	names := []string{}
 	for name := range seen {
@@ -136,7 +141,7 @@ func TestEncryptionConfigFormattingHidesKey(t *testing.T) {
 }
 
 func TestBlockCipherRoundTripAndTamper(t *testing.T) {
-	_, blkCipher, err := newEncryptionKeyFile(newTestEncryptionConfig(t, "s"))
+	_, blkCipher, err := newEncryptionKeyFile(newTestEncryptionConfig(t, "s"), "vol")
 	require.NoError(t, err)
 
 	big := make([]byte, 2*1024*1024+123) // multiple DARE packages
@@ -161,9 +166,13 @@ func TestBlockCipherRoundTripAndTamper(t *testing.T) {
 
 		_, err = blkCipher.decrypt(ciphertext[:len(ciphertext)-1])
 		assert.True(t, errors.Is(err, ErrBackupDecryptionFailed), "%s: truncated", name)
+
+		// Capacity equal to length is what makes DecryptBuffer panic on a short header.
+		_, err = blkCipher.decrypt(bytes.Clone(ciphertext[:1]))
+		assert.True(t, errors.Is(err, ErrBackupDecryptionFailed), "%s: one-byte fragment", name)
 	}
 
-	_, otherCipher, err := newEncryptionKeyFile(newTestEncryptionConfig(t, "s"))
+	_, otherCipher, err := newEncryptionKeyFile(newTestEncryptionConfig(t, "s"), "vol")
 	require.NoError(t, err)
 
 	// DARE cannot authenticate an empty stream: never write one, never accept one.
@@ -181,7 +190,7 @@ func TestBlockCipherRoundTripAndTamper(t *testing.T) {
 
 func TestEncryptionKeyFileUnwrap(t *testing.T) {
 	cfg := newTestEncryptionConfig(t, "secret-a")
-	keyFile, _, err := newEncryptionKeyFile(cfg)
+	keyFile, _, err := newEncryptionKeyFile(cfg, "vol")
 	require.NoError(t, err)
 
 	_, err = keyFile.unwrap(cfg)
@@ -210,14 +219,14 @@ func TestEncryptionKeyFileUnwrap(t *testing.T) {
 	assert.True(t, errors.Is(err, ErrBackupDecryptionFailed), "modified wrapped DEK")
 }
 
-func TestReconcileBackupEncryption(t *testing.T) {
+func TestLoadOrCreateVolumeCipher(t *testing.T) {
 	cfgA := newTestEncryptionConfig(t, "secret-a")
 	cfgB := newTestEncryptionConfig(t, "secret-b")
 
 	t.Run("fresh volume without Secret stays unencrypted", func(t *testing.T) {
 		driver := newMemDriver()
 		volume := &Volume{Name: "vol"}
-		c, err := reconcileBackupEncryption(driver, volume, nil)
+		c, err := loadOrCreateVolumeCipher(driver, volume, nil)
 		assert.NoError(t, err)
 		assert.Nil(t, c)
 		assert.Nil(t, volume.Encryption)
@@ -226,7 +235,7 @@ func TestReconcileBackupEncryption(t *testing.T) {
 	t.Run("fresh volume with Secret is established before any block", func(t *testing.T) {
 		driver := newMemDriver()
 		volume := &Volume{Name: "vol"}
-		c, err := reconcileBackupEncryption(driver, volume, cfgA)
+		c, err := loadOrCreateVolumeCipher(driver, volume, cfgA)
 		require.NoError(t, err)
 		require.NotNil(t, c)
 		assert.Equal(t, "secret-a", volume.Encryption.SecretName())
@@ -237,22 +246,22 @@ func TestReconcileBackupEncryption(t *testing.T) {
 		assert.Equal(t, "secret-a", stored.Encryption.SecretName(), "state recorded in volume.cfg")
 
 		// The same Secret reopens the same DEK, so incremental blocks stay readable.
-		c2, err := reconcileBackupEncryption(driver, stored, cfgA)
+		c2, err := loadOrCreateVolumeCipher(driver, stored, cfgA)
 		require.NoError(t, err)
 		assert.Equal(t, c.dek, c2.dek)
 
-		_, err = reconcileBackupEncryption(driver, stored, cfgB)
+		_, err = loadOrCreateVolumeCipher(driver, stored, cfgB)
 		assert.ErrorContains(t, err, `cannot change from "secret-a"`)
-		_, err = reconcileBackupEncryption(driver, stored, nil)
+		_, err = loadOrCreateVolumeCipher(driver, stored, nil)
 		assert.ErrorContains(t, err, `cannot change from "secret-a"`)
 	})
 
 	t.Run("volume with history stays unencrypted", func(t *testing.T) {
 		driver := newMemDriver()
-		_, err := reconcileBackupEncryption(driver, &Volume{Name: "vol", LastBackupName: "backup-1"}, cfgA)
+		_, err := loadOrCreateVolumeCipher(driver, &Volume{Name: "vol", LastBackupName: "backup-1"}, cfgA)
 		assert.ErrorContains(t, err, "cannot change from unencrypted")
 
-		c, err := reconcileBackupEncryption(driver, &Volume{Name: "vol", LastBackupName: "backup-1"}, nil)
+		c, err := loadOrCreateVolumeCipher(driver, &Volume{Name: "vol", LastBackupName: "backup-1"}, nil)
 		assert.NoError(t, err)
 		assert.Nil(t, c)
 	})
@@ -260,8 +269,23 @@ func TestReconcileBackupEncryption(t *testing.T) {
 	t.Run("blocks left by a failed unencrypted backup block encryption", func(t *testing.T) {
 		driver := newMemDriver()
 		driver.files[getBlockFilePath("vol", strings.Repeat("ab", 32))] = []byte("plaintext block")
-		_, err := reconcileBackupEncryption(driver, &Volume{Name: "vol"}, cfgA)
+		_, err := loadOrCreateVolumeCipher(driver, &Volume{Name: "vol"}, cfgA)
 		assert.ErrorContains(t, err, "cannot change from unencrypted")
+	})
+
+	t.Run("a listing failure does not establish encryption", func(t *testing.T) {
+		driver := newMemDriver()
+		driver.listErr = fmt.Errorf("storage unavailable")
+		_, err := loadOrCreateVolumeCipher(driver, &Volume{Name: "vol"}, cfgA)
+		assert.ErrorContains(t, err, "failed to list blocks")
+		assert.False(t, driver.FileExists(getEncryptionKeyFilePath("vol")))
+	})
+	t.Run("an unencrypted request does not list blocks", func(t *testing.T) {
+		driver := newMemDriver()
+		driver.listErr = fmt.Errorf("storage unavailable")
+		c, err := loadOrCreateVolumeCipher(driver, &Volume{Name: "vol"}, nil)
+		assert.NoError(t, err)
+		assert.Nil(t, c)
 	})
 }
 
@@ -269,7 +293,7 @@ func TestLoadBackupCipherDecidesFromMetadata(t *testing.T) {
 	driver := newMemDriver()
 	cfgA := newTestEncryptionConfig(t, "secret-a")
 	volume := &Volume{Name: "vol"}
-	_, err := reconcileBackupEncryption(driver, volume, cfgA)
+	_, err := loadOrCreateVolumeCipher(driver, volume, cfgA)
 	require.NoError(t, err)
 
 	c, err := loadBackupCipher(driver, "vol", nil, cfgA)
@@ -285,4 +309,43 @@ func TestLoadBackupCipherDecidesFromMetadata(t *testing.T) {
 
 	_, err = loadBackupCipher(driver, "vol", &BackupEncryption{FormatVersion: EncryptionFormatVersion + 1, Secret: "secret-a"}, cfgA)
 	assert.ErrorContains(t, err, "unsupported backup encryption format version")
+}
+
+func TestDerivedDEKIsStableAcrossKeyFileWrites(t *testing.T) {
+	cfg := newTestEncryptionConfig(t, "secret-a")
+
+	first, firstCipher, err := newEncryptionKeyFile(cfg, "vol")
+	require.NoError(t, err)
+	second, secondCipher, err := newEncryptionKeyFile(cfg, "vol")
+	require.NoError(t, err)
+	assert.Equal(t, firstCipher.dek, secondCipher.dek)
+
+	unwrapped, err := first.unwrap(cfg)
+	require.NoError(t, err)
+	assert.Equal(t, firstCipher.dek, unwrapped.dek)
+	unwrapped, err = second.unwrap(cfg)
+	require.NoError(t, err)
+	assert.Equal(t, firstCipher.dek, unwrapped.dek)
+
+	_, otherVolume, err := newEncryptionKeyFile(cfg, "other")
+	require.NoError(t, err)
+	assert.NotEqual(t, firstCipher.dek, otherVolume.dek)
+}
+
+func TestMissingVolumeMarkerRestoresEncryptionFromKeyFile(t *testing.T) {
+	driver := newMemDriver()
+	cfg := newTestEncryptionConfig(t, "secret-a")
+	volume := &Volume{Name: "vol"}
+	_, err := loadOrCreateVolumeCipher(driver, volume, cfg)
+	require.NoError(t, err)
+
+	volume.Encryption = nil
+	volume.LastBackupName = "backup-1"
+	cipher, err := loadOrCreateVolumeCipher(driver, volume, cfg)
+	require.NoError(t, err)
+	require.NotNil(t, cipher)
+	assert.Equal(t, "secret-a", volume.Encryption.SecretName())
+
+	_, err = loadOrCreateVolumeCipher(driver, &Volume{Name: "vol", LastBackupName: "backup-1"}, nil)
+	assert.ErrorContains(t, err, `cannot change from "secret-a"`)
 }

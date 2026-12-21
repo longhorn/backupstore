@@ -1,6 +1,7 @@
 package backupstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,6 +40,9 @@ const (
 // no-op Write would not exercise the code under test.
 type deltaMockStoreDriver struct {
 	fs afero.Fs
+
+	// beforeWrite, when set, runs before every Write, so a test can hold a write back.
+	beforeWrite func(path string)
 }
 
 func newDeltaMockStoreDriver(t *testing.T) *deltaMockStoreDriver {
@@ -96,6 +101,9 @@ func (m *deltaMockStoreDriver) Read(src string) (io.ReadCloser, error) {
 }
 
 func (m *deltaMockStoreDriver) Write(dst string, rs io.ReadSeeker) error {
+	if m.beforeWrite != nil {
+		m.beforeWrite(dst)
+	}
 	if err := m.fs.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 		return err
 	}
@@ -116,6 +124,10 @@ func (m *deltaMockStoreDriver) Write(dst string, rs io.ReadSeeker) error {
 func (m *deltaMockStoreDriver) List(listPath string) ([]string, error) {
 	fis, err := afero.ReadDir(m.fs, listPath)
 	if err != nil {
+		// Production drivers return an empty list when the prefix or directory is absent.
+		if os.IsNotExist(err) {
+			return []string{}, nil
+		}
 		return nil, err
 	}
 
@@ -1007,6 +1019,175 @@ func TestRestoreBlockProducersStopOnContextCancel(t *testing.T) {
 			case <-deadline:
 				t.Fatalf("%s: the block producer did not exit after the context was canceled", name)
 			}
+		}
+	}
+}
+
+func TestEncryptedDeltaBlockBackupRoundTrip(t *testing.T) {
+	assert := assert.New(t)
+
+	driver := newDeltaMockStoreDriver(t)
+	cfg := newTestEncryptionConfig(t, "secret-a")
+	ops := newMockDeltaOps()
+	config := newDeltaBackupConfig(ops)
+	config.Encryption = cfg
+
+	_, err := CreateDeltaBlockBackup("backup-enc", config)
+	assert.NoError(err)
+	ops.waitForSnapshotClosed(t)
+	assert.Empty(ops.getLastStatus(t).errMessage)
+
+	volume, err := loadVolume(driver, deltaVolumeName)
+	assert.NoError(err)
+	assert.Equal("secret-a", volume.Encryption.SecretName())
+	backup, err := loadBackup(driver, "backup-enc", deltaVolumeName)
+	assert.NoError(err)
+	assert.Equal("secret-a", backup.Encryption.SecretName())
+	assert.Len(backup.Blocks, 2)
+
+	plaintext := bytes.Repeat([]byte{1}, int(deltaBlockSize))
+	var blockPath string
+	err = afero.Walk(driver.fs, getBlockPath(deltaVolumeName), func(path string, info fs.FileInfo, walkErr error) error {
+		if walkErr != nil || info.IsDir() || filepath.Ext(path) != BLK_SUFFIX {
+			return walkErr
+		}
+		stored, readErr := afero.ReadFile(driver.fs, path)
+		if readErr != nil {
+			return readErr
+		}
+		assert.NotEqual(plaintext, stored, "stored block is still plaintext")
+		if blockPath == "" {
+			blockPath = path
+		}
+		return nil
+	})
+	assert.NoError(err)
+	assert.NotEmpty(blockPath)
+
+	backupURL := EncodeBackupURL("backup-enc", deltaVolumeName, deltaDriverURL)
+	restoreOps := newMockRestoreOps()
+	restoreConfig := newDeltaRestoreConfig(t, backupURL, restoreOps)
+	restoreConfig.Encryption = cfg
+	assert.NoError(RestoreDeltaBlockBackup(context.Background(), restoreConfig))
+	finalStatus := restoreOps.waitForTerminalStatus(t)
+	assert.NoError(finalStatus.err)
+	restored, err := os.ReadFile(restoreConfig.Filename)
+	assert.NoError(err)
+	assert.Equal(plaintext, restored[:deltaBlockSize])
+
+	missingKey := newMockRestoreOps()
+	missingConfig := newDeltaRestoreConfig(t, backupURL, missingKey)
+	err = RestoreDeltaBlockBackup(context.Background(), missingConfig)
+	assert.ErrorContains(err, `required backup encryption secret "secret-a" is unavailable`)
+
+	stored, err := afero.ReadFile(driver.fs, blockPath)
+	assert.NoError(err)
+	stored[0] ^= 0x01
+	assert.NoError(afero.WriteFile(driver.fs, blockPath, stored, 0644))
+	tampered := newMockRestoreOps()
+	tamperedConfig := newDeltaRestoreConfig(t, backupURL, tampered)
+	tamperedConfig.Encryption = cfg
+	assert.NoError(RestoreDeltaBlockBackup(context.Background(), tamperedConfig))
+	tamperedStatus := tampered.waitForTerminalStatus(t)
+	assert.ErrorIs(tamperedStatus.err, ErrBackupDecryptionFailed)
+
+	ops2 := newMockDeltaOps()
+	ops2.localSnapshots[deltaSnapshotName] = true
+	ops2.mappings = &types.Mappings{
+		BlockSize: deltaBlockSize,
+		Mappings:  []types.Mapping{{Offset: 2 * deltaBlockSize, Size: deltaBlockSize}},
+	}
+	config2 := newDeltaBackupConfig(ops2)
+	config2.Snapshot = &Snapshot{Name: "snap-3", CreatedTime: "2026-08-21T00:00:00Z"}
+	config2.Encryption = cfg
+	incremental, err := CreateDeltaBlockBackup("backup-enc-2", config2)
+	assert.NoError(err)
+	assert.True(incremental)
+	ops2.waitForSnapshotClosed(t)
+	assert.Empty(ops2.getLastStatus(t).errMessage)
+	backup2, err := loadBackup(driver, "backup-enc-2", deltaVolumeName)
+	assert.NoError(err)
+	assert.Equal("secret-a", backup2.Encryption.SecretName())
+	assert.Equal(backup.Blocks[0].BlockChecksum, backup2.Blocks[0].BlockChecksum)
+}
+
+// Two first backups of the same volume run at the same time: both read volume.cfg before
+// either records the encryption state, and both write encryption/key.json. Every block they
+// write or reuse must still decrypt with the key that ends up in key.json.
+func TestConcurrentFirstEncryptedBackupsRestore(t *testing.T) {
+	assert := assert.New(t)
+
+	driver := newDeltaMockStoreDriver(t)
+	cfg := newTestEncryptionConfig(t, "secret-a")
+
+	// Hold each key.json write until both backups reach it, so neither sees the other's key.
+	keyFile := getEncryptionKeyFilePath(deltaVolumeName)
+	var arrived sync.WaitGroup
+	arrived.Add(2)
+	var keyWrites atomic.Int32
+	driver.beforeWrite = func(path string) {
+		if path != keyFile || keyWrites.Add(1) > 2 {
+			return
+		}
+		arrived.Done()
+		arrived.Wait()
+	}
+
+	backups := []struct {
+		name     string
+		snapshot string
+		offsets  []int64
+	}{
+		{name: "backup-a", snapshot: "snap-a", offsets: []int64{0, 2}},
+		{name: "backup-b", snapshot: "snap-b", offsets: []int64{0, 3}}, // block 0 is shared
+	}
+	opsList := make([]*mockDeltaOps, len(backups))
+	errs := make([]error, len(backups))
+	var started sync.WaitGroup
+	for i, b := range backups {
+		ops := newMockDeltaOps()
+		ops.localSnapshots = map[string]bool{b.snapshot: true}
+		ops.mappings = &types.Mappings{BlockSize: deltaBlockSize}
+		for _, off := range b.offsets {
+			ops.mappings.Mappings = append(ops.mappings.Mappings, types.Mapping{Offset: off * deltaBlockSize, Size: deltaBlockSize})
+		}
+		config := newDeltaBackupConfig(ops)
+		config.Snapshot = &Snapshot{Name: b.snapshot, CreatedTime: "2026-08-20T00:00:00Z"}
+		config.Encryption = cfg
+		opsList[i] = ops
+
+		started.Add(1)
+		go func(i int, name string, config *DeltaBackupConfig) {
+			defer started.Done()
+			_, errs[i] = CreateDeltaBlockBackup(name, config)
+		}(i, b.name, config)
+	}
+	started.Wait()
+	assert.Equal(int32(2), keyWrites.Load(), "both backups must write key.json")
+
+	for i, b := range backups {
+		if !assert.NoError(errs[i], b.name) {
+			continue
+		}
+		opsList[i].waitForSnapshotClosed(t)
+		assert.Empty(opsList[i].getLastStatus(t).errMessage, b.name)
+	}
+
+	for _, b := range backups {
+		restoreOps := newMockRestoreOps()
+		restoreConfig := newDeltaRestoreConfig(t, EncodeBackupURL(b.name, deltaVolumeName, deltaDriverURL), restoreOps)
+		restoreConfig.Encryption = cfg
+		if !assert.NoError(RestoreDeltaBlockBackup(context.Background(), restoreConfig), b.name) {
+			continue
+		}
+		if !assert.NoError(restoreOps.waitForTerminalStatus(t).err, b.name) {
+			continue
+		}
+		restored, err := os.ReadFile(restoreConfig.Filename)
+		assert.NoError(err)
+		for _, off := range b.offsets {
+			want := bytes.Repeat([]byte{byte(off) + 1}, int(deltaBlockSize))
+			assert.Equal(want, restored[off*deltaBlockSize:(off+1)*deltaBlockSize], "%s: block %d", b.name, off)
 		}
 	}
 }

@@ -35,6 +35,7 @@ const (
 	encryptionKeySize          = 32
 
 	keyFingerprintContext = "longhorn-backup-encryption-key-fingerprint"
+	dekDerivationContext  = "longhorn-backup-encryption-dek:"
 )
 
 // ErrBackupDecryptionFailed is returned when ciphertext or authenticated metadata fails
@@ -94,18 +95,23 @@ func (e *BackupEncryption) SecretName() string {
 	return e.Secret
 }
 
-// encryptionKeyFile is encryption/key.json: the wrapped data-encryption key (DEK) and the
-// metadata needed to unwrap it. Every field that affects cryptographic processing is bound
-// to the wrapped DEK as additional authenticated data.
+// encryptionKeyFile is the content of encryption/key.json. It holds the volume's
+// data-encryption key (DEK), wrapped with the key-encryption key (KEK) from the Kubernetes
+// Secret. No key material is stored in plaintext.
+//
+// All fields except KeyWrapNonce and WrappedDEK are the additional authenticated data of
+// the wrap, so changing any of them makes unwrapping fail.
 type encryptionKeyFile struct {
-	FormatVersion    int    `json:"formatVersion"`
-	Algorithm        string `json:"algorithm"`
-	KeyProvider      string `json:"keyProvider"`
-	Secret           string `json:"secret"`
+	FormatVersion int    `json:"formatVersion"`
+	Algorithm     string `json:"algorithm"`   // block encryption, e.g. AES-256-GCM-DARE
+	KeyProvider   string `json:"keyProvider"` // where the KEK comes from: "secret"
+	// Secret is the name of the Kubernetes Secret holding the KEK, not the key itself.
+	Secret string `json:"secret"`
+	// KeyFingerprint is an HMAC of the KEK, used to report a replaced key before unwrapping.
 	KeyFingerprint   string `json:"keyFingerprint"`
-	KeyWrapAlgorithm string `json:"keyWrapAlgorithm"`
-	KeyWrapNonce     string `json:"keyWrapNonce"`
-	WrappedDEK       string `json:"wrappedDEK"`
+	KeyWrapAlgorithm string `json:"keyWrapAlgorithm"` // e.g. AES-256-GCM
+	KeyWrapNonce     string `json:"keyWrapNonce"`     // base64
+	WrappedDEK       string `json:"wrappedDEK"`       // base64 GCM ciphertext of the DEK
 }
 
 func (f *encryptionKeyFile) additionalData() ([]byte, error) {
@@ -135,12 +141,17 @@ func newKeyWrapAEAD(kek []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-// newEncryptionKeyFile generates a random DEK and wraps it under the KEK.
-func newEncryptionKeyFile(cfg *EncryptionConfig) (*encryptionKeyFile, *blockCipher, error) {
-	dek := make([]byte, encryptionKeySize)
-	if _, err := io.ReadFull(rand.Reader, dek); err != nil {
-		return nil, nil, errors.Wrap(err, "failed to generate backup data encryption key")
-	}
+// deriveVolumeDEK derives the volume DEK from the KEK and the volume name. Concurrent first
+// backups of the same volume then use the same DEK, whichever key.json write lands last.
+func deriveVolumeDEK(kek []byte, volumeName string) []byte {
+	mac := hmac.New(sha256.New, kek)
+	mac.Write([]byte(dekDerivationContext + volumeName))
+	return mac.Sum(nil)
+}
+
+// newEncryptionKeyFile derives the volume DEK and wraps it under the KEK.
+func newEncryptionKeyFile(cfg *EncryptionConfig, volumeName string) (*encryptionKeyFile, *blockCipher, error) {
+	dek := deriveVolumeDEK(cfg.kek, volumeName)
 	aead, err := newKeyWrapAEAD(cfg.kek)
 	if err != nil {
 		return nil, nil, err
@@ -242,11 +253,14 @@ func (c *blockCipher) encrypt(rs io.ReadSeeker) (io.ReadSeeker, error) {
 }
 
 func (c *blockCipher) decrypt(data []byte) ([]byte, error) {
-	plaintext, err := sio.DecryptBuffer(make([]byte, 0, len(data)), data, c.sioConfig())
-	if err != nil {
+	// DecryptBuffer parses a DARE header with src[:16] before checking that the slice is long
+	// enough. A 1-byte buffer whose capacity is below 16 panics instead of returning an error,
+	// which would kill the restore worker. The streaming reader checks the package length first.
+	var buf bytes.Buffer
+	if _, err := sio.Decrypt(&buf, bytes.NewReader(data), c.sioConfig()); err != nil {
 		return nil, ErrBackupDecryptionFailed
 	}
-	return plaintext, nil
+	return buf.Bytes(), nil
 }
 
 func getEncryptionPath(volumeName string) string {
@@ -268,20 +282,17 @@ func loadVolumeCipher(driver BackupStoreDriver, volumeName string, cfg *Encrypti
 // volumeHasBlocks reports whether any block was ever written for the volume, including
 // blocks left behind by a backup that failed before it completed.
 func volumeHasBlocks(driver BackupStoreDriver, volumeName string) (bool, error) {
-	blockPath := getBlockPath(volumeName)
-	dirs, err := driver.List(blockPath)
+	// List errors must fail the backup. FileExists checks one object key, not the blocks
+	// directory, so a failed listing of an existing plaintext backup would look empty and
+	// the next request could encrypt on top of those blocks.
+	dirs, err := driver.List(getBlockPath(volumeName))
 	if err != nil {
-		// Filesystem drivers return an error for a missing directory. Treat the error as
-		// "no blocks" only when the directory is really absent.
-		if driver.FileExists(blockPath) {
-			return false, errors.Wrapf(err, "failed to list blocks of volume %v", volumeName)
-		}
-		return false, nil
+		return false, errors.Wrapf(err, "failed to list blocks of volume %v", volumeName)
 	}
 	return len(dirs) > 0, nil
 }
 
-// reconcileBackupEncryption applies the requested encryption to a volume's established
+// loadOrCreateVolumeCipher applies the requested encryption to a volume's established
 // encryption state, and returns the block cipher to use, or nil for an unencrypted backup.
 //
 // The encryption state is fixed by the volume's first backup, so every block in the
@@ -289,7 +300,18 @@ func volumeHasBlocks(driver BackupStoreDriver, volumeName string) (bool, error) 
 //   - established encrypted: the request must use the same Secret;
 //   - established unencrypted (backups or blocks already exist): the request must be unencrypted;
 //   - no history: the request establishes the state, recorded before any block is written.
-func reconcileBackupEncryption(driver BackupStoreDriver, volume *Volume, cfg *EncryptionConfig) (*blockCipher, error) {
+func loadOrCreateVolumeCipher(driver BackupStoreDriver, volume *Volume, cfg *EncryptionConfig) (*blockCipher, error) {
+	if volume.Encryption == nil && driver.FileExists(getEncryptionKeyFilePath(volume.Name)) {
+		keyFile := &encryptionKeyFile{}
+		if err := LoadConfigInBackupStore(driver, getEncryptionKeyFilePath(volume.Name), keyFile); err != nil {
+			return nil, errors.Wrapf(err, "failed to load backup encryption metadata of volume %v", volume.Name)
+		}
+		volume.Encryption = &BackupEncryption{FormatVersion: keyFile.FormatVersion, Secret: keyFile.Secret}
+		if err := saveVolume(driver, volume); err != nil {
+			return nil, errors.Wrapf(err, "failed to restore backup encryption state of volume %v", volume.Name)
+		}
+	}
+
 	if volume.Encryption != nil {
 		if volume.Encryption.FormatVersion > EncryptionFormatVersion {
 			return nil, fmt.Errorf("unsupported backup encryption format version %v", volume.Encryption.FormatVersion)
@@ -300,25 +322,27 @@ func reconcileBackupEncryption(driver BackupStoreDriver, volume *Volume, cfg *En
 		return loadVolumeCipher(driver, volume.Name, cfg)
 	}
 
+	// An unencrypted request does not need to list blocks. Listing is only required to
+	// reject encryption on a volume that already has plaintext blocks and no last backup.
+	if cfg == nil {
+		return nil, nil
+	}
+	if volume.LastBackupName != "" {
+		return nil, fmt.Errorf("backup encryption secret for volume %q cannot change from unencrypted", volume.Name)
+	}
+
 	hasBlocks, err := volumeHasBlocks(driver, volume.Name)
 	if err != nil {
 		return nil, err
 	}
-	if volume.LastBackupName != "" || hasBlocks {
-		if cfg != nil {
-			return nil, fmt.Errorf("backup encryption secret for volume %q cannot change from unencrypted", volume.Name)
-		}
-		return nil, nil
-	}
-
-	if cfg == nil {
-		return nil, nil
+	if hasBlocks {
+		return nil, fmt.Errorf("backup encryption secret for volume %q cannot change from unencrypted", volume.Name)
 	}
 
 	// First backup of an encrypted volume: persist the wrapped DEK, then record the state in
 	// volume.cfg. Both happen before any block is written, so a crash in between leaves no
-	// encrypted block behind and the next attempt simply creates a new key file.
-	keyFile, blkCipher, err := newEncryptionKeyFile(cfg)
+	// encrypted block behind and the next attempt derives the same DEK again.
+	keyFile, blkCipher, err := newEncryptionKeyFile(cfg, volume.Name)
 	if err != nil {
 		return nil, err
 	}

@@ -66,9 +66,10 @@ type Backup struct {
 
 	Blocks     []BlockMapping `json:",omitempty"`
 	SingleFile BackupFile     `json:",omitempty"`
-
+	// Persisted marker
 	Encryption *BackupEncryption `json:"encryption,omitempty"`
-	cipher     *blockCipher
+	// runtime only; nil for an unencrypted backup
+	cipher *blockCipher
 }
 
 func (backup *Backup) GetBlockSize() (int64, error) {
