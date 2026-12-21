@@ -56,3 +56,13 @@ func TestGetBackupCredentialOmitsUnsetEncryptionEnv(t *testing.T) {
 		t.Fatal("unexpected encryption key in credential map")
 	}
 }
+
+func TestGetBackupCredentialRejectsPartialEncryptionEnv(t *testing.T) {
+	t.Setenv(types.BackupEncryptionSecret, "longhorn-backup-encryption")
+	t.Setenv(types.BackupEncryptionKey, "")
+
+	_, err := GetBackupCredential("nfs://nfs-server.example.com:/backups")
+	if err == nil {
+		t.Fatal("a Secret name without a key must fail")
+	}
+}

@@ -206,7 +206,7 @@ func CreateDeltaBlockBackup(backupName string, config *DeltaBackupConfig) (isInc
 
 	config.Volume.CompressionMethod = volume.CompressionMethod
 	config.Volume.DataEngine = volume.DataEngine
-	blkCipher, err := reconcileBackupEncryption(bsDriver, volume, config.Encryption)
+	blkCipher, err := loadOrCreateVolumeCipher(bsDriver, volume, config.Encryption)
 	if err != nil {
 		return false, err
 	}
