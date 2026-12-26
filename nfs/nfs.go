@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -72,7 +71,10 @@ func initFunc(destURL string) (backupstore.BackupStoreDriver, error) {
 
 	b.serverPath = u.Host + u.Path
 	b.destURL = KIND + "://" + b.serverPath
-	b.mountDir = filepath.Join(util.MountDir, strings.TrimRight(strings.ReplaceAll(u.Host, ".", "_"), ":"), u.Path)
+	b.mountDir, err = util.GetMountPoint(u.Host, u.Path)
+	if err != nil {
+		return nil, err
+	}
 
 	nfsOptions, exist := u.Query()["nfsOptions"]
 	if exist {

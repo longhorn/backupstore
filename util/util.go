@@ -294,12 +294,89 @@ func cleanupMount(mountDir string, mounter mount.Interface, log logrus.FieldLogg
 	return mount.CleanupMountPoint(mountDir, forceUnmounter, false)
 }
 
+// GetMountPoint returns the local mount point of a backup target share. The
+// share path is taken from the backup target URL, so a path that resolves
+// outside the directory of its server under MountDir is rejected.
+func GetMountPoint(host, sharePath string) (string, error) {
+	hostDir := filepath.Join(MountDir, strings.TrimRight(strings.ReplaceAll(host, ".", "_"), ":"))
+	mountPoint := filepath.Join(hostDir, sharePath)
+	if mountPoint != hostDir && !strings.HasPrefix(mountPoint, hostDir+string(filepath.Separator)) {
+		return "", fmt.Errorf("invalid share path %v: mount point %v is outside of %v", sharePath, mountPoint, hostDir)
+	}
+	if err := checkMountPointLinks(MountDir, mountPoint); err != nil {
+		return "", errors.Wrapf(err, "invalid share path %v", sharePath)
+	}
+	return mountPoint, nil
+}
+
+// checkMountPointLinks returns an error if an existing path element of
+// mountPoint below mountDir is a symbolic link. A share that is already
+// mounted below mountDir holds content of the backup target server, so a link
+// in it would redirect a nested mount point to another directory.
+func checkMountPointLinks(mountDir, mountPoint string) error {
+	rel, err := filepath.Rel(mountDir, mountPoint)
+	if err != nil {
+		return err
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("mount point %v is outside of %v", mountPoint, mountDir)
+	}
+
+	current := mountDir
+	for _, element := range strings.Split(rel, string(filepath.Separator)) {
+		current = filepath.Join(current, element)
+		info, err := os.Lstat(current)
+		if err != nil {
+			// The remaining elements do not exist yet. A corrupted mount is
+			// cleaned up by EnsureMountPoint.
+			if os.IsNotExist(err) || mount.IsCorruptedMnt(err) {
+				return nil
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("mount point %v contains the symbolic link %v", mountPoint, current)
+		}
+	}
+	return nil
+}
+
+// createMountPoint creates the directory mountPoint below mountDir. The
+// directories are created through an os.Root of mountDir, which does not
+// follow a symbolic link that leaves mountDir.
+func createMountPoint(mountDir, mountPoint string) error {
+	rel, err := filepath.Rel(mountDir, mountPoint)
+	if err != nil {
+		return err
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("mount point %v is outside of %v", mountPoint, mountDir)
+	}
+
+	if err := os.MkdirAll(mountDir, 0700); err != nil {
+		return err
+	}
+	if rel != "." {
+		root, err := os.OpenRoot(mountDir)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			_ = root.Close()
+		}()
+		if err := root.MkdirAll(rel, 0700); err != nil {
+			return err
+		}
+	}
+	return checkMountPointLinks(mountDir, mountPoint)
+}
+
 // EnsureMountPoint checks if the mount point is valid. If it is invalid, clean up mount point.
 func EnsureMountPoint(Kind, mountPoint string, mounter mount.Interface, log logrus.FieldLogger) (mounted bool, err error) {
 	defer func() {
 		if !mounted && err == nil {
-			if mkdirErr := os.MkdirAll(mountPoint, 0700); mkdirErr != nil {
-				err = errors.Wrapf(err, "cannot create mount directory %v", mountPoint)
+			if mkdirErr := createMountPoint(MountDir, mountPoint); mkdirErr != nil {
+				err = errors.Wrapf(mkdirErr, "cannot create mount directory %v", mountPoint)
 			}
 		}
 	}()
