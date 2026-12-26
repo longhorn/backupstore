@@ -294,6 +294,18 @@ func cleanupMount(mountDir string, mounter mount.Interface, log logrus.FieldLogg
 	return mount.CleanupMountPoint(mountDir, forceUnmounter, false)
 }
 
+// GetMountPoint returns the local mount point of a backup target share. The
+// share path is taken from the backup target URL, so a path that resolves
+// outside the directory of its server under MountDir is rejected.
+func GetMountPoint(host, sharePath string) (string, error) {
+	hostDir := filepath.Join(MountDir, strings.TrimRight(strings.ReplaceAll(host, ".", "_"), ":"))
+	mountPoint := filepath.Join(hostDir, sharePath)
+	if mountPoint != hostDir && !strings.HasPrefix(mountPoint, hostDir+string(filepath.Separator)) {
+		return "", fmt.Errorf("invalid share path %v: mount point %v is outside of %v", sharePath, mountPoint, hostDir)
+	}
+	return mountPoint, nil
+}
+
 // EnsureMountPoint checks if the mount point is valid. If it is invalid, clean up mount point.
 func EnsureMountPoint(Kind, mountPoint string, mounter mount.Interface, log logrus.FieldLogger) (mounted bool, err error) {
 	defer func() {
