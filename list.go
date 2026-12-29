@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/gammazero/workerpool"
@@ -60,7 +61,25 @@ type BackupInfo struct {
 	Messages map[types.MessageType]string
 }
 
-func addListVolume(driver BackupStoreDriver, volumeName string, volumeOnly bool) (*VolumeInfo, error) {
+// isDeletedVolumeLeftover checks if a volume folder is what remains of a deleted
+// volume, meaning it has neither volume.cfg nor any backup. It returns false if
+// the backupstore cannot be listed, so that the failure is still reported.
+func isDeletedVolumeLeftover(driver BackupStoreDriver, volumeName string) bool {
+	files, err := driver.List(getVolumePath(volumeName))
+	if err != nil || slices.Contains(files, VOLUME_CONFIG_FILE) {
+		return false
+	}
+
+	backupFiles, err := driver.List(getBackupPath(volumeName))
+	if err != nil {
+		return false
+	}
+	return len(util.ExtractNames(backupFiles, BACKUP_CONFIG_PREFIX, CFG_SUFFIX)) == 0
+}
+
+// addListVolume returns a nil VolumeInfo if skipDeleted is true and the volume
+// turns out to be a leftover of a deleted volume.
+func addListVolume(driver BackupStoreDriver, volumeName string, volumeOnly, skipDeleted bool) (*VolumeInfo, error) {
 	if volumeName == "" {
 		return nil, fmt.Errorf("invalid empty volume Name")
 	}
@@ -71,6 +90,11 @@ func addListVolume(driver BackupStoreDriver, volumeName string, volumeOnly bool)
 
 	volumeInfo := &VolumeInfo{Messages: make(map[types.MessageType]string)}
 	if !volumeExists(driver, volumeName) {
+		// The volume can be deleted after its name has been listed
+		if skipDeleted && isDeletedVolumeLeftover(driver, volumeName) {
+			return nil, nil
+		}
+
 		// If the backup volume folder exist but volume.cfg not exist
 		// save the error in Messages field
 		volumeInfo.Messages[types.MessageTypeError] = fmt.Sprintf("cannot find %v in backupstore", getVolumeFilePath(volumeName))
@@ -112,11 +136,17 @@ func List(volumeName, destURL string, volumeOnly bool) (map[string]*VolumeInfo, 
 		}
 	}
 
+	// A volume requested by name is always returned
+	skipDeleted := volumeName == ""
+
 	var errs []string
 	for _, volumeName := range volumeNames {
-		volumeInfo, err := addListVolume(driver, volumeName, volumeOnly)
+		volumeInfo, err := addListVolume(driver, volumeName, volumeOnly, skipDeleted)
 		if err != nil {
 			errs = append(errs, err.Error())
+			continue
+		}
+		if volumeInfo == nil {
 			continue
 		}
 		resp[volumeName] = volumeInfo
