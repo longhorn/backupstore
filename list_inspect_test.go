@@ -3,6 +3,7 @@ package backupstore
 import (
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -51,6 +52,10 @@ func (m *mockStoreDriver) List(listPath string) ([]string, error) {
 
 	fis, err := afero.ReadDir(m.fs, listPath)
 	if err != nil {
+		// Production drivers return an empty list when the path does not exist
+		if os.IsNotExist(err) {
+			return []string{}, nil
+		}
 		return nil, err
 	}
 
@@ -129,8 +134,10 @@ func TestListBackupVolumeNames(t *testing.T) {
 	err = afero.WriteFile(m.fs, getVolumeFilePath("pvc-1"), []byte(`{"Name":"pvc-1"}`), 0644)
 	assert.NoError(err)
 
-	// create pvc-2 folder without config
-	err = m.fs.MkdirAll(getVolumePath("pvc-2"), 0755)
+	// create pvc-2 folder with a backup but without config
+	err = m.fs.MkdirAll(getBackupPath("pvc-2"), 0755)
+	assert.NoError(err)
+	err = afero.WriteFile(m.fs, getBackupConfigPath("backup-1", "pvc-2"), []byte(`{}`), 0644)
 	assert.NoError(err)
 
 	// list backup volume names
@@ -139,6 +146,62 @@ func TestListBackupVolumeNames(t *testing.T) {
 	assert.Equal(2, len(volumeInfo))
 	assert.Equal(0, len(volumeInfo["pvc-1"].Messages))
 	assert.Equal(1, len(volumeInfo["pvc-2"].Messages))
+}
+
+// faultyStoreDriver fails to find config files, or to list one of the paths
+type faultyStoreDriver struct {
+	*mockStoreDriver
+	noFiles      bool
+	listFailPath string
+}
+
+func (f *faultyStoreDriver) FileExists(filePath string) bool {
+	return !f.noFiles && f.mockStoreDriver.FileExists(filePath)
+}
+
+func (f *faultyStoreDriver) List(listPath string) ([]string, error) {
+	if listPath == f.listFailPath {
+		return nil, fmt.Errorf("failed to list %v", listPath)
+	}
+	return f.mockStoreDriver.List(listPath)
+}
+
+func TestListDeletedVolumeLeftover(t *testing.T) {
+	assert := assert.New(t)
+
+	m := &mockStoreDriver{}
+	m.Init()
+	defer m.uninstall()
+
+	// pvc-1 has neither config nor backups, as during the removal of a volume
+	err := m.fs.MkdirAll(getVolumePath("pvc-1"), 0755)
+	assert.NoError(err)
+
+	// it is skipped when listing all volumes
+	for _, volumeOnly := range []bool{true, false} {
+		volumeInfo, err := List("", mockDriverURL, volumeOnly)
+		assert.NoError(err)
+		assert.Empty(volumeInfo)
+	}
+
+	// it is still reported when requested by name
+	volumeInfo, err := List("pvc-1", mockDriverURL, false)
+	assert.NoError(err)
+	assert.Equal(1, len(volumeInfo["pvc-1"].Messages))
+
+	// it is reported if the backups cannot be listed
+	driver := &faultyStoreDriver{mockStoreDriver: m, listFailPath: getBackupPath("pvc-1")}
+	info, err := addListVolume(driver, "pvc-1", true, true)
+	assert.NoError(err)
+	assert.Equal(1, len(info.Messages))
+
+	// a volume whose config is listed but cannot be checked is not a leftover
+	err = afero.WriteFile(m.fs, getVolumeFilePath("pvc-1"), []byte(`{"Name":"pvc-1"}`), 0644)
+	assert.NoError(err)
+	driver = &faultyStoreDriver{mockStoreDriver: m, noFiles: true}
+	info, err = addListVolume(driver, "pvc-1", true, true)
+	assert.NoError(err)
+	assert.Equal(1, len(info.Messages))
 }
 
 func TestListBackupVolumeBackups(t *testing.T) {
