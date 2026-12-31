@@ -5,7 +5,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -73,7 +72,10 @@ func initFunc(destURL string) (backupstore.BackupStoreDriver, error) {
 	b.password = os.Getenv("CIFS_PASSWORD")
 	b.serverPath = u.Host + u.Path
 	b.destURL = KIND + "://" + b.serverPath
-	b.mountDir = filepath.Join(util.MountDir, strings.TrimRight(strings.ReplaceAll(u.Host, ".", "_"), ":"), u.Path)
+	b.mountDir, err = util.GetMountPoint(u.Host, u.Path)
+	if err != nil {
+		return nil, err
+	}
 
 	cifsOptions, exist := u.Query()["cifsOptions"]
 	if exist {
